@@ -1,279 +1,293 @@
 var router = require('express').Router();
-var mongoose = require('mongoose');
-var Article = mongoose.model('Article');
-var Comment = mongoose.model('Comment');
-var User = mongoose.model('User');
 var auth = require('../auth');
+
+// ========== 内存数据库辅助函数 ==========
+const db = global.memoryDB;
+
+// 模拟 toJSONFor 方法（简化版）
+function toJSONFor(article, user) {
+  return {
+    slug: article.slug,
+    title: article.title,
+    description: article.description,
+    body: article.body,
+    tagList: article.tagList || [],
+    createdAt: article.createdAt,
+    updatedAt: article.updatedAt,
+    favorited: article.favorited || false,
+    favoritesCount: article.favoritesCount || 0,
+    author: article.author || { username: 'anonymous', bio: null, image: null }
+  };
+}
+
+// 模拟 populate author（简化版）
+function populateAuthor(article) {
+  if (article.authorId && db.users) {
+    const author = db.users.find(u => u.id === article.authorId);
+    if (author) {
+      article.author = {
+        username: author.username,
+        bio: author.bio || null,
+        image: author.image || null,
+        following: false
+      };
+    }
+  }
+  return article;
+}
+// =======================================
 
 // Preload article objects on routes with ':article'
 router.param('article', function(req, res, next, slug) {
-  Article.findOne({ slug: slug})
-    .populate('author')
-    .then(function (article) {
-      if (!article) { return res.sendStatus(404); }
+  // ✅ 内存数据库查询
+  const article = db.articles.find(a => a.slug === slug);
 
-      req.article = article;
+  if (!article) {
+    return res.sendStatus(404);
+  }
 
-      return next();
-    }).catch(next);
+  req.article = populateAuthor({ ...article });
+  return next();
 });
 
+// Preload comment objects（简化：评论直接存在 article 里）
 router.param('comment', function(req, res, next, id) {
-  Comment.findById(id).then(function(comment){
-    if(!comment) { return res.sendStatus(404); }
+  const article = db.articles.find(a => a.slug === req.params.article);
+  if (!article || !article.comments) {
+    return res.sendStatus(404);
+  }
 
-    req.comment = comment;
+  const comment = article.comments.find(c => c.id == id);
+  if (!comment) {
+    return res.sendStatus(404);
+  }
 
-    return next();
-  }).catch(next);
+  req.comment = comment;
+  return next();
 });
 
+// Get articles list
 router.get('/', auth.optional, function(req, res, next) {
-  var query = {};
-  var limit = 20;
-  var offset = 0;
+  let articles = [...db.articles]; // 复制数组避免修改原数据
+  let limit = parseInt(req.query.limit) || 20;
+  let offset = parseInt(req.query.offset) || 0;
 
-  if(typeof req.query.limit !== 'undefined'){
-    limit = req.query.limit;
+  // 过滤：按标签
+  if (req.query.tag) {
+    articles = articles.filter(a => a.tagList && a.tagList.includes(req.query.tag));
   }
 
-  if(typeof req.query.offset !== 'undefined'){
-    offset = req.query.offset;
+  // 过滤：按作者
+  if (req.query.author) {
+    articles = articles.filter(a => a.author && a.author.username === req.query.author);
   }
 
-  if( typeof req.query.tag !== 'undefined' ){
-    query.tagList = {"$in" : [req.query.tag]};
+  // 过滤：按收藏者（简化：跳过）
+  if (req.query.favorited) {
+    articles = []; // 内存模式暂不支持收藏过滤
   }
 
-  Promise.all([
-    req.query.author ? User.findOne({username: req.query.author}) : null,
-    req.query.favorited ? User.findOne({username: req.query.favorited}) : null
-  ]).then(function(results){
-    var author = results[0];
-    var favoriter = results[1];
+  // 分页 + 排序
+  articles = articles
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+    .slice(offset, offset + limit);
 
-    if(author){
-      query.author = author._id;
-    }
+  // 格式化返回
+  const user = req.payload ? db.users.find(u => u.id === req.payload.id) : null;
 
-    if(favoriter){
-      query._id = {$in: favoriter.favorites};
-    } else if(req.query.favorited){
-      query._id = {$in: []};
-    }
-
-    return Promise.all([
-      Article.find(query)
-        .limit(Number(limit))
-        .skip(Number(offset))
-        .sort({createdAt: 'desc'})
-        .populate('author')
-        .exec(),
-      Article.count(query).exec(),
-      req.payload ? User.findById(req.payload.id) : null,
-    ]).then(function(results){
-      var articles = results[0];
-      var articlesCount = results[1];
-      var user = results[2];
-
-      return res.json({
-        articles: articles.map(function(article){
-          return article.toJSONFor(user);
-        }),
-        articlesCount: articlesCount
-      });
-    });
-  }).catch(next);
+  return res.json({
+    articles: articles.map(a => toJSONFor(populateAuthor({ ...a }), user)),
+    articlesCount: db.articles.length
+  });
 });
 
+// Get feed (articles from followed users) - 简化版
 router.get('/feed', auth.required, function(req, res, next) {
-  var limit = 20;
-  var offset = 0;
-
-  if(typeof req.query.limit !== 'undefined'){
-    limit = req.query.limit;
+  const user = db.users.find(u => u.id === req.payload.id);
+  if (!user) {
+    return res.sendStatus(401);
   }
 
-  if(typeof req.query.offset !== 'undefined'){
-    offset = req.query.offset;
-  }
+  // 简化：返回所有文章（内存模式暂不支持关注逻辑）
+  let articles = [...db.articles]
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+    .slice(0, 20);
 
-  User.findById(req.payload.id).then(function(user){
-    if (!user) { return res.sendStatus(401); }
-
-    Promise.all([
-      Article.find({ author: {$in: user.following}})
-        .limit(Number(limit))
-        .skip(Number(offset))
-        .populate('author')
-        .exec(),
-      Article.count({ author: {$in: user.following}})
-    ]).then(function(results){
-      var articles = results[0];
-      var articlesCount = results[1];
-
-      return res.json({
-        articles: articles.map(function(article){
-          return article.toJSONFor(user);
-        }),
-        articlesCount: articlesCount
-      });
-    }).catch(next);
+  return res.json({
+    articles: articles.map(a => toJSONFor(populateAuthor({ ...a }), user)),
+    articlesCount: articles.length
   });
 });
 
+// Create article
 router.post('/', auth.required, function(req, res, next) {
-  User.findById(req.payload.id).then(function(user){
-    if (!user) { return res.sendStatus(401); }
-
-    var article = new Article(req.body.article);
-
-    article.author = user;
-
-    return article.save().then(function(){
-      console.log(article.author);
-      return res.json({article: article.toJSONFor(user)});
-    });
-  }).catch(next);
-});
-
-// return a article
-router.get('/:article', auth.optional, function(req, res, next) {
-  Promise.all([
-    req.payload ? User.findById(req.payload.id) : null,
-    req.article.populate('author').execPopulate()
-  ]).then(function(results){
-    var user = results[0];
-
-    return res.json({article: req.article.toJSONFor(user)});
-  }).catch(next);
-});
-
-// update article
-router.put('/:article', auth.required, function(req, res, next) {
-  User.findById(req.payload.id).then(function(user){
-    if(req.article.author._id.toString() === req.payload.id.toString()){
-      if(typeof req.body.article.title !== 'undefined'){
-        req.article.title = req.body.article.title;
-      }
-
-      if(typeof req.body.article.description !== 'undefined'){
-        req.article.description = req.body.article.description;
-      }
-
-      if(typeof req.body.article.body !== 'undefined'){
-        req.article.body = req.body.article.body;
-      }
-
-      if(typeof req.body.article.tagList !== 'undefined'){
-        req.article.tagList = req.body.article.tagList
-      }
-
-      req.article.save().then(function(article){
-        return res.json({article: article.toJSONFor(user)});
-      }).catch(next);
-    } else {
-      return res.sendStatus(403);
-    }
-  });
-});
-
-// delete article
-router.delete('/:article', auth.required, function(req, res, next) {
-  User.findById(req.payload.id).then(function(user){
-    if (!user) { return res.sendStatus(401); }
-
-    if(req.article.author._id.toString() === req.payload.id.toString()){
-      return req.article.remove().then(function(){
-        return res.sendStatus(204);
-      });
-    } else {
-      return res.sendStatus(403);
-    }
-  }).catch(next);
-});
-
-// Favorite an article
-router.post('/:article/favorite', auth.required, function(req, res, next) {
-  var articleId = req.article._id;
-
-  User.findById(req.payload.id).then(function(user){
-    if (!user) { return res.sendStatus(401); }
-
-    return user.favorite(articleId).then(function(){
-      return req.article.updateFavoriteCount().then(function(article){
-        return res.json({article: article.toJSONFor(user)});
-      });
-    });
-  }).catch(next);
-});
-
-// Unfavorite an article
-router.delete('/:article/favorite', auth.required, function(req, res, next) {
-  var articleId = req.article._id;
-
-  User.findById(req.payload.id).then(function (user){
-    if (!user) { return res.sendStatus(401); }
-
-    return user.unfavorite(articleId).then(function(){
-      return req.article.updateFavoriteCount().then(function(article){
-        return res.json({article: article.toJSONFor(user)});
-      });
-    });
-  }).catch(next);
-});
-
-// return an article's comments
-router.get('/:article/comments', auth.optional, function(req, res, next){
-  Promise.resolve(req.payload ? User.findById(req.payload.id) : null).then(function(user){
-    return req.article.populate({
-      path: 'comments',
-      populate: {
-        path: 'author'
-      },
-      options: {
-        sort: {
-          createdAt: 'desc'
-        }
-      }
-    }).execPopulate().then(function(article) {
-      return res.json({comments: req.article.comments.map(function(comment){
-        return comment.toJSONFor(user);
-      })});
-    });
-  }).catch(next);
-});
-
-// create a new comment
-router.post('/:article/comments', auth.required, function(req, res, next) {
-  User.findById(req.payload.id).then(function(user){
-    if(!user){ return res.sendStatus(401); }
-
-    var comment = new Comment(req.body.comment);
-    comment.article = req.article;
-    comment.author = user;
-
-    return comment.save().then(function(){
-      req.article.comments.push(comment);
-
-      return req.article.save().then(function(article) {
-        res.json({comment: comment.toJSONFor(user)});
-      });
-    });
-  }).catch(next);
-});
-
-router.delete('/:article/comments/:comment', auth.required, function(req, res, next) {
-  if(req.comment.author.toString() === req.payload.id.toString()){
-    req.article.comments.remove(req.comment._id);
-    req.article.save()
-      .then(Comment.find({_id: req.comment._id}).remove().exec())
-      .then(function(){
-        res.sendStatus(204);
-      });
-  } else {
-    res.sendStatus(403);
+  const user = db.users.find(u => u.id === req.payload.id);
+  if (!user) {
+    return res.sendStatus(401);
   }
+
+  const articleData = req.body.article || {};
+
+  // 生成 slug
+  const slug = articleData.title
+    ? articleData.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') + '-' + Date.now()
+    : 'article-' + (db.nextArticleId || 1);
+
+  const newArticle = {
+    id: db.nextArticleId++,
+    slug: slug,
+    title: articleData.title || 'Untitled',
+    description: articleData.description || '',
+    body: articleData.body || '',
+    tagList: articleData.tagList || [],
+    createdAt: new Date(),
+    updatedAt: new Date(),
+    favorited: false,
+    favoritesCount: 0,
+    authorId: user.id,
+    author: {
+      username: user.username,
+      bio: user.bio || null,
+      image: user.image || null,
+      following: false
+    },
+    comments: []
+  };
+
+  db.articles.push(newArticle);
+
+  return res.json({ article: toJSONFor(newArticle, user) });
+});
+
+// Get single article
+router.get('/:article', auth.optional, function(req, res, next) {
+  const user = req.payload ? db.users.find(u => u.id === req.payload.id) : null;
+  return res.json({ article: toJSONFor(req.article, user) });
+});
+
+// Update article
+router.put('/:article', auth.required, function(req, res, next) {
+  const user = db.users.find(u => u.id === req.payload.id);
+
+  // 权限检查：只有作者能更新
+  if (req.article.authorId !== req.payload.id) {
+    return res.sendStatus(403);
+  }
+
+  const updates = req.body.article || {};
+
+  if (updates.title !== undefined) req.article.title = updates.title;
+  if (updates.description !== undefined) req.article.description = updates.description;
+  if (updates.body !== undefined) req.article.body = updates.body;
+  if (updates.tagList !== undefined) req.article.tagList = updates.tagList;
+
+  req.article.updatedAt = new Date();
+
+  return res.json({ article: toJSONFor(req.article, user) });
+});
+
+// Delete article
+router.delete('/:article', auth.required, function(req, res, next) {
+  // 权限检查
+  if (req.article.authorId !== req.payload.id) {
+    return res.sendStatus(403);
+  }
+
+  // 从数组中删除
+  const index = db.articles.findIndex(a => a.slug === req.article.slug);
+  if (index !== -1) {
+    db.articles.splice(index, 1);
+  }
+
+  return res.sendStatus(204);
+});
+
+// Favorite article（简化：只记录，不真正收藏）
+router.post('/:article/favorite', auth.required, function(req, res, next) {
+  const user = db.users.find(u => u.id === req.payload.id);
+  if (!user) {
+    return res.sendStatus(401);
+  }
+
+  req.article.favorited = true;
+  req.article.favoritesCount = (req.article.favoritesCount || 0) + 1;
+
+  return res.json({ article: toJSONFor(req.article, user) });
+});
+
+// Unfavorite article
+router.delete('/:article/favorite', auth.required, function(req, res, next) {
+  const user = db.users.find(u => u.id === req.payload.id);
+  if (!user) {
+    return res.sendStatus(401);
+  }
+
+  req.article.favorited = false;
+  req.article.favoritesCount = Math.max(0, (req.article.favoritesCount || 1) - 1);
+
+  return res.json({ article: toJSONFor(req.article, user) });
+});
+
+// Get article comments
+router.get('/:article/comments', auth.optional, function(req, res, next) {
+  const user = req.payload ? db.users.find(u => u.id === req.payload.id) : null;
+
+  const comments = (req.article.comments || []).map(c => ({
+    id: c.id,
+    createdAt: c.createdAt,
+    updatedAt: c.updatedAt,
+    body: c.body,
+    author: c.author || { username: 'anonymous' }
+  }));
+
+  return res.json({ comments: comments });
+});
+
+// Create comment
+router.post('/:article/comments', auth.required, function(req, res, next) {
+  const user = db.users.find(u => u.id === req.payload.id);
+  if (!user) {
+    return res.sendStatus(401);
+  }
+
+  const commentData = req.body.comment || {};
+
+  const newComment = {
+    id: db.nextCommentId++,
+    body: commentData.body || '',
+    createdAt: new Date(),
+    updatedAt: new Date(),
+    author: {
+      username: user.username,
+      bio: user.bio || null,
+      image: user.image || null
+    }
+  };
+
+  if (!req.article.comments) {
+    req.article.comments = [];
+  }
+  req.article.comments.push(newComment);
+
+  return res.json({ comment: newComment });
+});
+
+// Delete comment
+router.delete('/:article/comments/:comment', auth.required, function(req, res, next) {
+  // 权限检查：只有评论作者能删除
+  if (req.comment.author.username !== db.users.find(u => u.id === req.payload.id)?.username) {
+    return res.sendStatus(403);
+  }
+
+  // 从文章评论数组中删除
+  if (req.article.comments) {
+    const index = req.article.comments.findIndex(c => c.id === req.comment.id);
+    if (index !== -1) {
+      req.article.comments.splice(index, 1);
+    }
+  }
+
+  return res.sendStatus(204);
 });
 
 module.exports = router;

@@ -1,0 +1,11 @@
+用例ID,测试场景,输入数据,执行步骤,预期结果,测试类型,测试技能
+TC-001,正常创建文章,"{""title"":""测试"",""description"":""desc"",""body"":""body""}","1. POST /api/articles\n2. 传入JSON数据","返回200，包含article对象",正向,等价类划分
+TC-002,标题为空,"{""title"":"""",""description"":""desc"",""body"":""body""}","1. POST /api/articles\n2. title为空","返回422，提示错误",负向,边界值分析
+TC-003,标题超长(256字符),"{""title"":""AAA...256个"",""description"":""desc"",""body"":""body""}","1. POST /api/articles\n2. title为256字符","返回422，提示过长",负向,边界值分析
+TC-004,未登录创建文章,不带Token调用POST接口,"1. 移除Authorization头\n2. POST /api/articles","返回401 Unauthorized",负向,异常流程
+TC-005,获取文章列表,GET /api/articles,"1. GET /api/articles","返回200，articles数组",正向,场景法
+TC-006,获取不存在的文章,GET /api/articles/not-exist,"1. GET /api/articles/not-exist","返回404",负向,边界值分析
+TC-007,更新他人文章,PUT /api/articles/slug,"1. 用用户A的token\n2. 更新用户B的文章","返回403",负向,异常流程
+TC-008,删除文章,DELETE /api/articles/slug,"1. DELETE /api/articles/slug","返回204",正向,场景法
+TC-009,发表评论,POST /api/articles/slug/comments,"1. POST评论数据","返回200，包含comment",正向,等价类划分
+TC-010,标签数组测试,"{""tagList"":[""tag1"",""tag2""]}",POST创建文章,"返回200，标签正常保存",正向,边界值分析
